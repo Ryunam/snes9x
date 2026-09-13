@@ -1,15 +1,17 @@
 #include <cstring>
 #include <vector>
 #include <string>
+#include <optional>
 #include "vulkan_context.hpp"
 
 namespace Vulkan
 {
 
-static std::unique_ptr<vk::DynamicLoader> dl;
+static std::unique_ptr<vk::detail::DynamicLoader> dynamic_loader;
 
 Context::Context()
 {
+    swapchain = std::make_unique<Swapchain>(*this);
 }
 
 Context::~Context()
@@ -20,7 +22,6 @@ Context::~Context()
     wait_idle();
     swapchain.reset();
     command_pool.reset();
-    descriptor_pool.reset();
     allocator.destroy();
     surface.reset();
     wait_idle();
@@ -29,33 +30,51 @@ Context::~Context()
 
 static bool load_loader()
 {
-    if (dl)
+    if (dynamic_loader)
         return true;
 
-    dl = std::make_unique<vk::DynamicLoader>();
-    if (!dl->success())
+    dynamic_loader = std::make_unique<vk::detail::DynamicLoader>();
+    if (!dynamic_loader->success())
     {
-        dl.reset();
+        dynamic_loader.reset();
         return false;
     }
 
     auto vkGetInstanceProcAddr =
-        dl->getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
+        dynamic_loader->getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(vkGetInstanceProcAddr);
     return true;
 }
 
-static vk::UniqueInstance create_instance_preamble(const char *wsi_extension)
+static vk::UniqueInstance create_instance()
 {
     load_loader();
-    if (!dl || !dl->success())
+    if (!dynamic_loader || !dynamic_loader->success())
         return {};
 
-    std::vector<const char *> extensions = {
-        wsi_extension,
-        VK_KHR_SURFACE_EXTENSION_NAME
+    // Try to load any usable surface extensions
+    std::vector<std::string> surface_extension_names = {
+        "VK_KHR_surface",
+        "VK_KHR_xlib_surface",
+        "VK_KHR_wayland_surface",
+        "VK_KHR_win32_surface",
     };
+
+    auto instance_extensions = vk::enumerateInstanceExtensionProperties().value;
+
+    std::vector<const char *> extensions;
+    for (auto &extension : instance_extensions)
+    {
+        if (std::find_if(surface_extension_names.begin(), surface_extension_names.end(),
+            [&extension](auto &e) {
+                return e == extension.extensionName;
+            }) != surface_extension_names.end())
+        {
+            extensions.push_back(extension.extensionName);
+        }
+    }
+
     vk::ApplicationInfo application_info({}, {}, {}, {}, VK_API_VERSION_1_1);
     vk::InstanceCreateInfo instance_create_info({}, &application_info, {}, extensions);
 
@@ -75,7 +94,7 @@ static vk::UniqueInstance create_instance_preamble(const char *wsi_extension)
 std::vector<std::string> Vulkan::Context::get_device_list()
 {
     std::vector<std::string> device_names;
-    auto instance = create_instance_preamble(VK_KHR_SURFACE_EXTENSION_NAME);
+    auto instance = create_instance();
     if (!instance)
         return {};
 
@@ -93,45 +112,35 @@ std::vector<std::string> Vulkan::Context::get_device_list()
 }
 
 #ifdef VK_USE_PLATFORM_WIN32_KHR
-bool Context::init_win32(HINSTANCE hinstance, HWND hwnd, int preferred_device)
+bool Context::create_win32_surface(HINSTANCE hinstance, HWND hwnd)
 {
-    instance = create_instance_preamble(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
-    if (!instance)
-        return false;
-
     auto win32_surface_create_info = vk::Win32SurfaceCreateInfoKHR{}
         .setHinstance(hinstance)
         .setHwnd(hwnd);
-    surface = instance->createWin32SurfaceKHRUnique(win32_surface_create_info).value;
-    if (!surface)
+    auto retval = instance->createWin32SurfaceKHRUnique(win32_surface_create_info);
+    if (retval.result != vk::Result::eSuccess)
         return false;
-    return init(preferred_device);
+    surface = std::move(retval.value);
+    return true;
 }
 #endif
 
 #ifdef VK_USE_PLATFORM_XLIB_KHR
-bool Context::init_Xlib(Display *dpy, Window xid, int preferred_device)
+bool Context::create_Xlib_surface(Display *dpy, Window xid)
 {
-    instance = create_instance_preamble(VK_KHR_XLIB_SURFACE_EXTENSION_NAME);
-    if (!instance)
-        return false;
-
     auto retval = instance->createXlibSurfaceKHRUnique({ {}, dpy, xid });
     if (retval.result != vk::Result::eSuccess)
         return false;
     surface = std::move(retval.value);
 
-    return init(preferred_device);
+    return true;
 }
 #endif
 
 #ifdef VK_USE_PLATFORM_WAYLAND_KHR
-bool Context::init_wayland(wl_display *dpy, wl_surface *parent, int initial_width, int initial_height, int preferred_device)
-{
-    instance = create_instance_preamble(VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME);
-    if (!instance)
-        return false;
 
+bool Context::create_wayland_surface(wl_display *dpy, wl_surface *parent)
+{
     auto wayland_surface_create_info = vk::WaylandSurfaceCreateInfoKHR{}
         .setSurface(parent)
         .setDisplay(dpy);
@@ -141,35 +150,31 @@ bool Context::init_wayland(wl_display *dpy, wl_surface *parent, int initial_widt
         return false;
     surface = std::move(new_surface);
 
-    return init(preferred_device, initial_width, initial_height);
+    return true;
 }
 #endif
 
-bool Context::init(int preferred_device, int initial_width, int initial_height)
+bool Context::destroy_surface()
 {
-    init_device(preferred_device);
-    init_vma();
-    init_command_pool();
-    init_descriptor_pool();
-
-    create_swapchain(initial_width, initial_height);
     wait_idle();
+    if (swapchain)
+        swapchain->uncreate();
+
+    surface.reset();
+
     return true;
 }
 
-bool Context::init_descriptor_pool()
+bool Context::init()
 {
-    auto descriptor_pool_size = vk::DescriptorPoolSize{}
-        .setDescriptorCount(9)
-        .setType(vk::DescriptorType::eCombinedImageSampler);
-    auto descriptor_pool_create_info = vk::DescriptorPoolCreateInfo{}
-        .setPoolSizes(descriptor_pool_size)
-        .setMaxSets(20)
-        .setFlags(vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet);
+    instance = create_instance();
+    if (!instance)
+        return false;
+    init_device();
+    init_vma();
+    init_command_pool();
 
-    auto retval = device.createDescriptorPoolUnique(descriptor_pool_create_info);
-    descriptor_pool = std::move(retval.value);
-
+    wait_idle();
     return true;
 }
 
@@ -192,7 +197,7 @@ static bool find_extension(std::vector<vk::ExtensionProperties> &props, const ch
                         }) != props.end();
 };
 
-static uint32_t find_graphics_queue(vk::PhysicalDevice &device)
+static std::optional<uint32_t> find_graphics_queue(vk::PhysicalDevice &device)
 {
     auto queue_props = device.getQueueFamilyProperties();
     for (size_t i = 0; i < queue_props.size(); i++)
@@ -203,7 +208,7 @@ static uint32_t find_graphics_queue(vk::PhysicalDevice &device)
         }
     }
 
-    return UINT32_MAX;
+    return std::nullopt;
 }
 
 static bool check_extensions(std::vector<const char *> &required_extensions, vk::PhysicalDevice &device)
@@ -217,55 +222,90 @@ static bool check_extensions(std::vector<const char *> &required_extensions, vk:
     return true;
 };
 
-bool Context::init_device(int preferred_device)
+bool Context::init_device()
 {
     std::vector<const char *> required_extensions = {
         VK_KHR_SWAPCHAIN_EXTENSION_NAME,
     };
 
     auto device_list = instance->enumeratePhysicalDevices().value;
-    physical_device = nullptr;
+    bool device_chosen = false;
+    physical_device = vk::PhysicalDevice();
 
     if (preferred_device > -1 &&
         (size_t)preferred_device < device_list.size() &&
         check_extensions(required_extensions, device_list[preferred_device]))
     {
         physical_device = device_list[preferred_device];
+        device_chosen = true;
     }
 
-    if (physical_device == nullptr)
+    if (!device_chosen)
     {
         for (auto &device : device_list)
         {
             if (check_extensions(required_extensions, device))
             {
                 physical_device = device;
+                device_chosen = true;
                 break;
             }
         }
     }
 
-    auto extension_properties = physical_device.enumerateDeviceExtensionProperties().value;
-    physical_device.getProperties(&physical_device_props);
+    if (!device_chosen)
+        return false;
 
-    graphics_queue_family_index = find_graphics_queue(physical_device);
-    if (graphics_queue_family_index == UINT32_MAX)
+    auto chain = physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,
+                                              vk::PhysicalDeviceAntiLagFeaturesAMD,
+                                              vk::PhysicalDevicePresentWaitFeaturesKHR>();
+
+    if (chain.isLinked<vk::PhysicalDevicePresentWaitFeaturesKHR>())
+    {
+        std::vector<const char *> present_wait_extensions = {
+            VK_KHR_PRESENT_ID_EXTENSION_NAME,
+            VK_KHR_PRESENT_WAIT_EXTENSION_NAME
+        };
+
+        if (chain.get<vk::PhysicalDevicePresentWaitFeaturesKHR>().presentWait &&
+            check_extensions(present_wait_extensions, physical_device))
+        {
+            for (auto &ext : present_wait_extensions)
+                required_extensions.push_back(ext);
+            have_present_wait = true;
+        }
+    }
+
+    if (chain.isLinked<vk::PhysicalDeviceAntiLagFeaturesAMD>())
+    {
+        std::vector<const char *> anti_lag_extensions = { VK_AMD_ANTI_LAG_EXTENSION_NAME };
+
+        if (chain.get<vk::PhysicalDeviceAntiLagFeaturesAMD>().antiLag &&
+            check_extensions(anti_lag_extensions, physical_device))
+        {
+            required_extensions.push_back(anti_lag_extensions[0]);
+            have_anti_lag = true;
+        }
+    }
+
+    if (auto index = find_graphics_queue(physical_device))
+        graphics_queue_family_index = *index;
+    else
         return false;
 
     std::vector<float> priorities = { 1.0f };
     vk::DeviceQueueCreateInfo dqci({}, graphics_queue_family_index, priorities);
     vk::DeviceCreateInfo dci({}, dqci, {}, required_extensions);
 
+    vk::PhysicalDevicePresentWaitFeaturesKHR physical_device_present_wait_feature(have_present_wait);
+    dci.setPNext(&physical_device_present_wait_feature);
+    vk::PhysicalDevicePresentIdFeaturesKHR physical_device_present_id_feature(have_present_wait);
+    physical_device_present_wait_feature.setPNext(&physical_device_present_id_feature);
+    vk::PhysicalDeviceAntiLagFeaturesAMD physical_device_anti_lag_feature(have_anti_lag);
+    physical_device_present_id_feature.setPNext(&physical_device_anti_lag_feature);
+
     device = physical_device.createDevice(dci).value;
     queue = device.getQueue(graphics_queue_family_index, 0);
-
-    auto surface_formats = physical_device.getSurfaceFormatsKHR(surface.get()).value;
-    if (std::find_if(surface_formats.begin(),
-                     surface_formats.end(),
-                     [](vk::SurfaceFormatKHR &f) {
-                         return (f.format == vk::Format::eB8G8R8A8Unorm);
-                     }) == surface_formats.end())
-        return false;
 
     return true;
 }
@@ -286,16 +326,46 @@ bool Context::init_vma()
     return true;
 }
 
-bool Context::create_swapchain(int width, int height)
+bool Context::update_anti_lag_stage(vk::AntiLagStageAMD stage)
 {
-    wait_idle();
-    swapchain = std::make_unique<Swapchain>(device, physical_device, queue, surface.get(), command_pool.get());
-    return swapchain->create(2, width, height);
+    if (!have_anti_lag || !device)
+        return false;
+
+    vk::AntiLagPresentationInfoAMD pinfo;
+    vk::AntiLagDataAMD data;
+
+    pinfo.setFrameIndex(anti_lag_frame_index);
+    pinfo.setStage(stage);
+    data.setPPresentationInfo(&pinfo);
+    data.setMaxFPS(0);
+    data.setMode(vk::AntiLagModeAMD::eOn);
+    device.antiLagUpdateAMD(data);
+
+    if (stage == vk::AntiLagStageAMD::ePresent)
+        anti_lag_frame_index++;
+
+    return true;
 }
 
-bool Context::recreate_swapchain(int width, int height)
+bool Context::update_anti_lag_input()
 {
-    return swapchain->recreate(width, height);
+    return update_anti_lag_stage(vk::AntiLagStageAMD::eInput);
+}
+
+bool Context::update_anti_lag_present()
+{
+    return update_anti_lag_stage(vk::AntiLagStageAMD::ePresent);
+}
+
+bool Context::create_swapchain()
+{
+    wait_idle();
+    return swapchain->create();
+}
+
+bool Context::recreate_swapchain()
+{
+    return swapchain->recreate();
 }
 
 void Context::wait_idle()
@@ -311,15 +381,6 @@ vk::CommandBuffer Context::begin_cmd_buffer()
     one_time_use_cmd = command_buffer[0];
     one_time_use_cmd.begin({ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
     return one_time_use_cmd;
-}
-
-void Context::hard_barrier(vk::CommandBuffer cmd)
-{
-    vk::MemoryBarrier barrier(vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
-                              vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite);
-    cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-                        vk::PipelineStageFlagBits::eAllCommands,
-                        {}, barrier, {}, {});
 }
 
 void Context::end_cmd_buffer()

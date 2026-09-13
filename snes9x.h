@@ -186,6 +186,7 @@ struct STimings
 	int32	IRQFlagChanging;	// This value is just a hack.
 	int32	APUSpeedup;
 	bool8	APUAllowTimeOverflow;
+    int32   GSUCelDelay;
 };
 
 struct SSettings
@@ -315,6 +316,7 @@ struct SSettings
 	int	TwoClockCycles;
 	int	MaxSpriteTilesPerLine;
 	int	ChannelsVolumePercent[9];
+    bool8   DisableGSUCycleMode;
 };
 
 struct SSNESGameFixes
