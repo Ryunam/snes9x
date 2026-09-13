@@ -1,9 +1,9 @@
-Package: com.libretro.snes9x
-Name: snes9x
+Package: com.libretro.snes9x-pure
+Name: Snes9x Pure
 Depends: 
 Version: 0.0.1
 Architecture: iphoneos-arm
-Description: Libretro iOS core of SNES9x
+Description: Libretro iOS core of Snes9x Pure
 Maintainer: libretro
 Author: libretro
 Section: System

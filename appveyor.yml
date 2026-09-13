@@ -22,14 +22,14 @@ environment:
     config: libretro Release
     platform: Win32
     arch: libretro
-    output: libretro\Win32\libretro Release\snes9x_libretro.dll
+    output: libretro\Win32\libretro Release\snes9x_pure_libretro.dll
     APPVEYOR_BUILD_WORKER_IMAGE: Visual Studio 2022
 
   - generator: "Visual Studio 2022"
     config: libretro Release
     platform: x64
     arch: libretro-x64
-    output: libretro\x64\libretro Release\snes9x_libretro.dll
+    output: libretro\x64\libretro Release\snes9x_pure_libretro.dll
     APPVEYOR_BUILD_WORKER_IMAGE: Visual Studio 2022
 
 init:
@@ -45,6 +45,7 @@ build_script:
 after_build:
   - ps: $env:my_version = "$env:APPVEYOR_BUILD_VERSION-$($env:APPVEYOR_REPO_COMMIT.substring(0,7))"
   - set package_name=snes9x-%my_version%-%arch%
+  - if "%config%"=="libretro Release" set package_name=snes9x-pure-%my_version%-%arch%
   - if exist artifacts rmdir /s /q artifacts
   - mkdir artifacts
   - copy "%output%" artifacts
